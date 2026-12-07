@@ -23,6 +23,9 @@
 
 #define VRAM_OBJ_BASE_ADDR (4 * 0x4000)
 
+#define OAM_ENTRY_SIZE  8
+#define OAM_ENTRY_COUNT 128
+
 #define DISPSTAT_W 0 // in VBLANK
 #define DISPSTAT_G 1 // in HBLANK
 #define DISPSTAT_Z 2 // VCOUNT == DISPCNT >> 8
@@ -43,6 +46,13 @@
 #define DISPCNT_U 13 // Enable window 0
 #define DISPCNT_V 14 // Enable window 1
 #define DISPCNT_W 15 // Enable obj windows
+
+static const uint8_t obj_dims[4][4][2] = {
+    { { 8, 8 },  { 16, 16 }, { 32, 32 }, { 64, 64 } },
+    { { 16, 8 }, { 32, 8 },  { 32, 16 }, { 64, 32 } },
+    { { 8, 16 }, { 8, 32 },  { 16, 32 }, { 32, 64 } },
+    { { 8, 8 },  { 8, 8 },   { 8, 8 },   { 8, 8 }   }, // undefined behaviour if sh is 0b11
+};
 
 static inline void set_pixel_rgb(gba_t *gba, uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b) {
     if (!gba->ppu.pixels)
@@ -82,7 +92,7 @@ static inline uint16_t pram_read_u16(gba_t *gba, uint32_t address) {
 
     assert(address < sizeof(gba->bus.pram));
 
-    return (gba->bus.pram[address + 1] << 8) | gba->bus.pram[address];
+    return (((uint16_t) gba->bus.pram[address + 1]) << 8) | ((uint16_t) gba->bus.pram[address]);
 }
 
 static inline uint16_t vram_read_u16(gba_t *gba, uint32_t address) {
@@ -91,7 +101,7 @@ static inline uint16_t vram_read_u16(gba_t *gba, uint32_t address) {
 
     assert(address < sizeof(gba->bus.vram));
 
-    return (gba->bus.vram[address + 1] << 8) | gba->bus.vram[address];
+    return (((uint16_t) gba->bus.vram[address + 1]) << 8) | ((uint16_t) gba->bus.vram[address]);
 }
 
 static inline uint16_t oam_read_u16(gba_t *gba, uint32_t address) {
@@ -100,7 +110,16 @@ static inline uint16_t oam_read_u16(gba_t *gba, uint32_t address) {
 
     assert(address < sizeof(gba->bus.oam));
 
-    return (gba->bus.oam[address + 1] << 8) | gba->bus.oam[address];
+    return (((uint16_t) gba->bus.oam[address + 1]) << 8) | ((uint16_t) gba->bus.oam[address]);
+}
+
+static inline uint32_t oam_read_u32(gba_t *gba, uint32_t address) {
+    address                   = ALIGN(address, 2);
+    gba->bus.ppu_oam_accessed = gba->ppu.last_sync_cycle;
+
+    assert(address < sizeof(gba->bus.oam));
+
+    return (((uint32_t) gba->bus.oam[address + 3]) << 24) | (((uint32_t) gba->bus.oam[address + 2]) << 16) | (((uint32_t) gba->bus.oam[address + 1]) << 8) | ((uint32_t) gba->bus.oam[address]);
 }
 
 void gba_ppu_reset(gba_t *gba) {
@@ -139,7 +158,7 @@ static inline bool bg_is_enabled(gba_t *gba, uint8_t bg) {
 }
 
 static uint16_t text_fetch_m(gba_t *gba, uint8_t bg, uint32_t x, uint32_t y) {
-    uint16_t bgxcnt  = IO_BG0CNT + bg;
+    uint16_t bgxcnt = IO_BG0CNT + bg;
 
     uint8_t screen_base_block = (gba->bus.io[bgxcnt] >> 8) & 0x1F;
     uint8_t screen_size       = (gba->bus.io[bgxcnt] >> 14) & 0x03;
@@ -337,94 +356,233 @@ static inline void draw_affine_bg(gba_t *gba, uint8_t bg, uint32_t x, uint32_t y
     // TODO
 }
 
-static inline void draw_obj(gba_t *gba, int32_t y) {
-    gba_ppu_t *ppu = &gba->ppu;
+static inline bool obj_is_enabled(gba_t *gba) {
+    return CHECK_BIT(gba->bus.io[IO_DISPCNT], DISPCNT_S);
+}
 
-    if (y >= GBA_SCREEN_HEIGHT)
-        return;
-
-#define OBJ_ATTR_FETCH_CYCLES 2
-#define OAM_ENTRY_SIZE        8
-
-    if (ppu->scanline_cycle < OBJ_FETCH_DELAY || (ppu->scanline_cycle % OBJ_ATTR_FETCH_CYCLES) != OBJ_ATTR_FETCH_CYCLES - 1)
-        return;
-
-    // TODO obj are fetched the previous scanline. unlike bg, they do not follow the current ppu.x coord, instead they insert at their attribute coord
-
-    // TODO 32 bit read takes 2 cycles
-    uint32_t address  = ALIGN(ppu->obj.id * OAM_ENTRY_SIZE, 4);
-    uint32_t attrs01  = oam_read_u16(gba, address);
-    attrs01          |= oam_read_u16(gba, address + 2) << 16;
-
+static inline bool obj_attrs01_is_enabled(gba_t *gba, uint32_t attrs01, int32_t y) {
     int32_t obj_y = attrs01 & 0xFF;
     if (obj_y >= GBA_SCREEN_HEIGHT)
         obj_y -= 256;
-    uint8_t om = (attrs01 >> 8) & 0x03;
-
-    // TODO
-    // For regular sprites width / 2 16-bit VRAM accesses are performed (one access every two cycles). With each access
-    // two pixels are rendered (even for 4BPP tile data).
-
-    uint8_t gm      = (attrs01 >> 10) & 0x03;
-    bool    mos     = CHECK_BIT(attrs01, 12);
-    bool    is_8bpp = CHECK_BIT(attrs01, 13);
-    uint8_t sh      = (attrs01 >> 14) & 0x03;
 
     int32_t obj_x = (attrs01 >> 16) & 0x01FF;
     if (obj_x >= GBA_SCREEN_WIDTH)
         obj_x -= 512;
-    bool    flip_x = CHECK_BIT(attrs01, 28);
-    bool    flip_y = CHECK_BIT(attrs01, 29);
-    uint8_t sz     = (attrs01 >> 30) & 0x03;
 
-    static const uint8_t obj_dims[4][4][2] = {
-        { { 8, 8 },  { 16, 16 }, { 32, 32 }, { 64, 64 } },
-        { { 16, 8 }, { 32, 8 },  { 32, 16 }, { 64, 32 } },
-        { { 8, 16 }, { 8, 32 },  { 16, 32 }, { 32, 64 } },
-        { { 8, 8 },  { 8, 8 },   { 8, 8 },   { 8, 8 }   }, // undefined behaviour if sh is 0b11
-    };
+    uint8_t om = (attrs01 >> 8) & 0x03;
+    uint8_t sh = (attrs01 >> 14) & 0x03;
+    uint8_t sz = (attrs01 >> 30) & 0x03;
 
     uint8_t obj_w = obj_dims[sh][sz][0];
     uint8_t obj_h = obj_dims[sh][sz][1];
 
-    if (om == 0b10 || y < obj_y || y >= obj_y + obj_h) {
-        ppu->obj.id = (ppu->obj.id + 1) % 128;
-        return;
+    bool is_enabled_and_vertically_intersects = (om != 0b10) && (y >= obj_y) && (y < (obj_y + obj_h));
+    bool is_horizontally_visible              = (obj_x + obj_w > 0) && (obj_x < GBA_SCREEN_WIDTH);
+
+    return is_enabled_and_vertically_intersects && is_horizontally_visible;
+}
+
+static void obj_fetch_a(gba_t *gba, uint32_t y) {
+    gba_ppu_t *ppu = &gba->ppu;
+
+    switch (ppu->obj.oam_state) {
+    case OBJ_STATE_A01:
+        ppu->obj.attrs01_pending = oam_read_u32(gba, ALIGN(ppu->obj.id * OAM_ENTRY_SIZE, 4));
+
+        if (obj_attrs01_is_enabled(gba, ppu->obj.attrs01_pending, y)) {
+            ppu->obj.oam_state = OBJ_STATE_A2;
+        } else {
+            ppu->obj.id++;
+            ppu->obj.oam_state = OBJ_STATE_A01;
+        }
+        break;
+
+    case OBJ_STATE_A2:
+        ppu->obj.attr2 = oam_read_u16(gba, ALIGN(ppu->obj.id * OAM_ENTRY_SIZE, 4) + 4);
+
+        int32_t obj_y = ppu->obj.attrs01_pending & 0xFF;
+        if (obj_y >= GBA_SCREEN_HEIGHT)
+            obj_y -= 256;
+
+        int32_t obj_x = (ppu->obj.attrs01_pending >> 16) & 0x01FF;
+        if (obj_x >= GBA_SCREEN_WIDTH)
+            obj_x -= 512;
+
+        uint8_t sh = (ppu->obj.attrs01_pending >> 14) & 0x03;
+        uint8_t sz = (ppu->obj.attrs01_pending >> 30) & 0x03;
+
+        uint8_t obj_w = obj_dims[sh][sz][0];
+
+        ppu->obj.vram_fetches     = 0;
+        ppu->obj.vram_fetch_count = obj_w / 2;
+        uint32_t discarded_pixels = obj_x < 0 ? -obj_x : 0;
+
+        ppu->obj.vram_fetch_count  = obj_w / 2;
+        ppu->obj.vram_fetch_count -= discarded_pixels / 2;
+
+        ppu->obj.id++;
+        ppu->obj.attrs01_rendering = ppu->obj.attrs01_pending;
+        ppu->obj.oam_state_lock    = false;
+        ppu->obj.oam_state         = OBJ_STATE_A01;
+        break;
+
+    default:
+        break;
     }
+}
 
-    uint16_t attr2 = oam_read_u16(gba, (ppu->obj.id * OAM_ENTRY_SIZE) + 4);
+static uint16_t obj_fetch_v(gba_t *gba, uint32_t x, uint32_t y) {
+    gba_ppu_t *ppu = &gba->ppu;
 
-    uint16_t base_tile_id = attr2 & 0x03FF;
-    uint8_t  priority     = (attr2 >> 10) & 0x03;
+    bool is_8bpp = CHECK_BIT(ppu->obj.attrs01_rendering, 13);
+    bool flip_x  = CHECK_BIT(ppu->obj.attrs01_rendering, 28);
 
-    bool     is_1d_mapping = CHECK_BIT(gba->bus.io[IO_DISPCNT], DISPCNT_D);
-    uint16_t mapping_width = is_1d_mapping ? 8 : 32;
+    // fetch new tile if it is first vram fetch for this obj or if we go over a tile boundary
+    uint8_t char_addr_align_mask = (4 << is_8bpp) - 1;
+    uint8_t new_tile_mask        = flip_x ? char_addr_align_mask : 0; // if flip_x --> char_data_addr is decrementing --> tile boundary happens with underflow
+    bool    is_new_tile          = (ppu->obj.vram_fetches == 0) || ((ppu->obj.char_data_addr & char_addr_align_mask) == new_tile_mask);
 
-    for (int32_t x = MAX(obj_x, 0); x < obj_x + obj_w && x < GBA_SCREEN_WIDTH; x++) { // TODO x/y oob
-        uint32_t tile_x = x - obj_x;
-        uint32_t tile_y = y - obj_y;
+    if (is_new_tile) {
+        uint16_t base_tile_id = ppu->obj.attr2 & 0x03FF;
+        // uint8_t  priority     = (ppu->obj.attr2 >> 10) & 0x03;
+        // uint8_t  palette_bank = (ppu->obj.attr2 >> 12) & 0x07;
+
+        int32_t obj_y = ppu->obj.attrs01_rendering & 0xFF;
+        if (obj_y >= GBA_SCREEN_HEIGHT)
+            obj_y -= 256;
+        // uint8_t om = (ppu->obj.attrs01_rendering >> 8) & 0x03;
+
+        // uint8_t gm      = (ppu->obj.attrs01_rendering >> 10) & 0x03;
+        // bool    mos     = CHECK_BIT(ppu->obj.attrs01_rendering, 12);
+        uint8_t sh = (ppu->obj.attrs01_rendering >> 14) & 0x03;
+
+        int32_t obj_x = (ppu->obj.attrs01_rendering >> 16) & 0x01FF;
+        if (obj_x >= GBA_SCREEN_WIDTH)
+            obj_x -= 512;
+
+        bool    flip_y = CHECK_BIT(ppu->obj.attrs01_rendering, 29);
+        uint8_t sz     = (ppu->obj.attrs01_rendering >> 30) & 0x03;
+
+        uint8_t obj_w = obj_dims[sh][sz][0];
+        uint8_t obj_h = obj_dims[sh][sz][1];
+
+        // coords of pixel to fetch within the obj
+        // uint32_t obj_draw_x = ppu->obj.x - obj_x;
+        uint32_t obj_draw_x = x - obj_x;
+        uint32_t obj_draw_y = y - obj_y;
 
         // TODO Sprite rendering for the current scanline starts at cycle #40 of the previous scanline and continues
         // either until the horizontal blanking period of that previous scanline (if DISPCNT.bit5 = 1) or until cycle
         // #40 of the current scanline (if DISPCNT.bit5 = 0).
 
         if (flip_x)
-            tile_x = (obj_w - 1) - tile_x;
+            obj_draw_x = (obj_w - 1) - obj_draw_x;
         if (flip_y)
-            tile_y = (obj_h - 1) - tile_y;
+            obj_draw_y = (obj_h - 1) - obj_draw_y;
 
-        uint16_t tile_id = base_tile_id + ((tile_y / 8) * mapping_width) + tile_x / 8;
+        bool     is_1d_mapping = CHECK_BIT(gba->bus.io[IO_DISPCNT], DISPCNT_D);
+        uint16_t mapping_width = is_1d_mapping ? (obj_w / 8) : 32;
 
-        // if (is_8bpp) {
-        //     ppu->obj.scanline_layers[y & 1][x] = render_text_tile_8bpp(gba, VRAM_OBJ_BASE_ADDR, tile_id, x - obj_x, y - obj_y, flip_x, flip_y);
-        // } else { // 4bpp
-        //     uint8_t palette_bank = (attr2 >> 12) & 0x0F;
-        //     // store palette bank in hi byte of line layer to be used by compositing step later
-        //     ppu->obj.scanline_layers[y & 1][x] = (palette_bank << 4) | render_text_tile_4bpp(gba, VRAM_OBJ_BASE_ADDR, tile_id, x - obj_x, y - obj_y, flip_x, flip_y);
-        // }
+        uint16_t tile_id = (base_tile_id + ((obj_draw_y / 8) * mapping_width) + (obj_draw_x / 8)) & 0x03FF;
+
+        uint32_t tile_x = obj_draw_x % 8;
+        uint32_t tile_y = obj_draw_y % 8;
+
+        uint32_t char_addr_offset  = tile_id << (5 + is_8bpp); // 8bpp: tile_id * 0x40 | 4bpp: tile_id * 0x20
+        char_addr_offset          += tile_y << (2 + is_8bpp);  // 8bpp: tile_y * 8     | 4bpp: tile_y * 4
+        char_addr_offset          += tile_x >> (1 - is_8bpp);  // 8bpp: tile_x / 1     | 4bpp: tile_x / 2
+
+        ppu->obj.char_data_addr = VRAM_OBJ_BASE_ADDR + char_addr_offset;
     }
 
-    ppu->obj.id = (ppu->obj.id + 1) % 128;
+    uint16_t pixels = 0;
+    if (is_8bpp)
+        pixels = vram_read_u16(gba, ppu->obj.char_data_addr);
+    else
+        pixels = vram_read_u8(gba, ppu->obj.char_data_addr);
+
+    int8_t char_addr_increment = (1 + is_8bpp);
+    if (flip_x)
+        char_addr_increment = -char_addr_increment;
+    ppu->obj.char_data_addr += char_addr_increment; // TODO upper limit?
+
+    ppu->obj.oam_state_lock = (ppu->obj.vram_fetches != 0) && ((ppu->obj.vram_fetches + 1) != ppu->obj.vram_fetch_count);
+    ppu->obj.vram_fetches++;
+
+    if (flip_x) {
+        if (is_8bpp)
+            pixels = ((pixels << 8) & 0xFF00) | ((pixels >> 8) & 0x00FF);
+        else
+            pixels = ((pixels << 4) & 0x00F0) | ((pixels >> 4) & 0x000F);
+    }
+
+    return pixels;
+}
+
+static inline void draw_obj(gba_t *gba, int32_t y) {
+    gba_ppu_t *ppu = &gba->ppu;
+
+    if (y >= GBA_SCREEN_HEIGHT)
+        return;
+
+    if (ppu->scanline_cycle < OBJ_FETCH_DELAY)
+        return;
+
+    uint32_t scanline_draw_cycle = ppu->scanline_cycle - OBJ_FETCH_DELAY;
+    if (scanline_draw_cycle & 1)
+        return;
+
+    if (ppu->scanline_cycle == OBJ_FETCH_DELAY) {
+        ppu->obj.id               = 0;
+        ppu->obj.oam_state_lock   = false;
+        ppu->obj.oam_state        = OBJ_STATE_A01;
+        ppu->obj.vram_fetch_count = 0;
+        ppu->obj.vram_fetches     = 0;
+    }
+
+    if (ppu->obj.id >= OAM_ENTRY_COUNT)
+        return;
+
+    bool fetch_v = ppu->obj.vram_fetches < ppu->obj.vram_fetch_count;
+    if (fetch_v) {
+        bool is_8bpp = CHECK_BIT(ppu->obj.attrs01_rendering, 13);
+
+        int32_t obj_x = (ppu->obj.attrs01_rendering >> 16) & 0x01FF;
+        if (obj_x >= GBA_SCREEN_WIDTH)
+            obj_x -= 512;
+
+        uint32_t x_offset = ppu->obj.vram_fetches << (1 - is_8bpp);
+
+        int32_t x  = MAX(obj_x, 0);
+        x         += x_offset;
+
+        uint16_t pixels = obj_fetch_v(gba, x, y);
+
+        x = MAX(obj_x, obj_x % 2);
+        x += x_offset;
+
+        uint8_t current_obj_layer = y & 1;
+        if (is_8bpp) {
+            if ((x >= 0 && x < 240) && (ppu->obj.scanline[current_obj_layer][x] == 0))
+                ppu->obj.scanline[current_obj_layer][x] = (pixels >> 0) & 0xFF;
+            x++;
+            if ((x >= 0 && x < 240) && (ppu->obj.scanline[current_obj_layer][x] == 0))
+                ppu->obj.scanline[current_obj_layer][x] = (pixels >> 8) & 0xFF;
+            x++;
+        } else {
+            uint8_t palette_bank = (ppu->obj.attr2 >> 12) & 0x0F;
+
+            if ((x >= 0 && x < 240) && (ppu->obj.scanline[current_obj_layer][x] == 0))
+                ppu->obj.scanline[current_obj_layer][x] = (palette_bank << 4) | ((pixels >> 0) & 0x0F);
+            x++;
+            if ((x >= 0 && x < 240) && (ppu->obj.scanline[current_obj_layer][x] == 0))
+                ppu->obj.scanline[current_obj_layer][x] = (palette_bank << 4) | ((pixels >> 4) & 0x0F);
+            x++;
+        }
+    }
+
+    if (!ppu->obj.oam_state_lock)
+        obj_fetch_a(gba, y);
 }
 
 static inline void draw_bg_mode0(gba_t *gba) {
@@ -606,6 +764,23 @@ static inline void compositing(gba_t *gba) {
             }
         }
 
+        bool obj_enabled = CHECK_BIT(gba->bus.io[IO_DISPCNT], DISPCNT_S);
+        if (obj_enabled && (mode == 0 || mode == 2)) { // TODO is this mode check accurate?
+            uint8_t current_obj_layer = y & 1;
+
+            uint16_t palette_bank  = ppu->obj.scanline[current_obj_layer][x] >> 4;
+            uint16_t palette_index = ppu->obj.scanline[current_obj_layer][x] & 0x0F;
+
+            // cleanup behind us
+            ppu->obj.scanline[current_obj_layer][x] = 0;
+
+            if (palette_index != 0) {
+                if (palette_bank)
+                    palette_index |= palette_bank << 4;
+                ppu->composite.a = 0x0200 + (palette_index << 1);
+            }
+        }
+
         if (fetch_pram)
             ppu->composite.a = pram_read_u16(gba, ppu->composite.a);
         break;
@@ -631,43 +806,28 @@ static inline void compositing(gba_t *gba) {
     default:
         break;
     }
-
-    // bool obj_enabled = CHECK_BIT(gba->bus.io[IO_DISPCNT], DISPCNT_S);
-    // if (obj_enabled && (mode == 0 || mode == 2)) { // TODO is this mode check accurate?
-    //     uint8_t current_obj_layer = y & 1;
-
-    //     uint16_t palette_bank  = ppu->obj.scanline_layers[current_obj_layer][x] >> 8;
-    //     uint16_t palette_index = ppu->obj.scanline_layers[current_obj_layer][x] & 0x0F;
-
-    //     ppu->obj.scanline_layers[current_obj_layer][x] = 0;
-
-    //     if (palette_index != 0) {
-    //         if (palette_bank)
-    //             palette_index |= palette_bank << 4;
-    //         // color = pram_read_u16(gba, 0x0200 + (palette_index << 1));
-    //     }
-    // }
 }
 
 void gba_ppu_sync(gba_t *gba) {
     gba_ppu_t *ppu = &gba->ppu;
 
-    // LOG_WARN("ppu sync %" PRIu64, gba->sched.cycle - gba->ppu.last_sync_cycle);
-
     assert(gba->sched.cycle - gba->ppu.last_sync_cycle < SCANLINE_DURATION);
 
     for (; gba->ppu.last_sync_cycle < gba->sched.cycle; gba->ppu.last_sync_cycle++) {
-        // switch (PPU_GET_MODE(gba)) {
-        // case 0:
-        // case 2:
-        //     if (gba->bus.io[IO_VCOUNT] == GBA_SCREEN_HEIGHT + VBLANK_HEIGHT - 1)
-        //         draw_obj(gba, 0);
-        //     else
-        //         draw_obj(gba, gba->bus.io[IO_VCOUNT] + 1);
-        //     break;
-        // default:
-        //     break;
-        // }
+        switch (PPU_GET_MODE(gba)) {
+        case 0:
+        case 2:
+            if (!obj_is_enabled(gba))
+                break;
+
+            if (gba->bus.io[IO_VCOUNT] == GBA_SCREEN_HEIGHT + VBLANK_HEIGHT - 1)
+                draw_obj(gba, 0);
+            else
+                draw_obj(gba, gba->bus.io[IO_VCOUNT] + 1);
+            break;
+        default:
+            break;
+        }
 
         bool is_vdraw = !CHECK_BIT(gba->bus.io[IO_DISPSTAT], DISPSTAT_W);
         bool is_hdraw = ppu->scanline_cycle < HDRAW_DURATION;

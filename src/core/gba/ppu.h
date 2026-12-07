@@ -4,7 +4,7 @@
 
 #define PPU_GET_MODE(gba) ((gba)->bus.io[IO_DISPCNT] & 0x07)
 
-typedef enum {
+typedef enum : uint8_t {
     GBA_PPU_PERIOD_HDRAW,
     GBA_PPU_PERIOD_HBLANK,
     GBA_PPU_PERIOD_VBLANK
@@ -27,8 +27,23 @@ typedef struct {
     } bgs[4];
 
     struct {
-        uint8_t id;
-        uint8_t scanline_layers[2][GBA_SCREEN_WIDTH];
+        uint16_t id;
+        uint32_t attrs01_rendering;
+        uint32_t attrs01_pending;
+        uint16_t attr2;
+        uint8_t  scanline[2][GBA_SCREEN_WIDTH];
+
+        enum : uint8_t {
+            OBJ_STATE_A01,
+            OBJ_STATE_A2,
+        } oam_state;
+
+        uint8_t vram_fetches;
+        uint8_t vram_fetch_count;
+
+        bool oam_state_lock;
+
+        uint32_t char_data_addr;
     } obj;
 
     uint8_t *pixels;
