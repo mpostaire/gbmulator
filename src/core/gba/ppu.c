@@ -558,7 +558,7 @@ static inline void draw_obj(gba_t *gba, int32_t y) {
 
         uint16_t pixels = obj_fetch_v(gba, x, y);
 
-        x = MAX(obj_x, obj_x % 2);
+        x  = MAX(obj_x, obj_x % 2);
         x += x_offset;
 
         uint8_t current_obj_layer = y & 1;
@@ -737,7 +737,7 @@ static inline void compositing(gba_t *gba) {
         ppu->composite.a = 0;
         bool fetch_pram  = true;
 
-        for (uint8_t i = 0; i < sizeof(ppu->bgs) / sizeof(*ppu->bgs); i++) {
+        for (int8_t i = (sizeof(ppu->bgs) / sizeof(*ppu->bgs)) - 1; i >= 0; i--) {
             bool bg_enabled = CHECK_BIT(gba->bus.io[IO_DISPCNT], i + DISPCNT_I);
             if (!bg_enabled)
                 continue;
